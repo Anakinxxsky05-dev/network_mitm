@@ -14,11 +14,16 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include "networkmitm_ssl_for_system_service_impl.hpp"
-#include "networkmitm_ssl_service_impl.hpp"
 #include "networkmitm_utils.hpp"
+#include "networkmitm_pki_trace.hpp"
+#include "networkmitm_device_pki.hpp"
 #include <stratosphere.hpp>
 
 namespace ams {
+// Older libstratosphere aborts during __appInit on firmware 23, before Main.
+// Require the upstream implementation that recognizes the target firmware.
+static_assert(hos::Version_Max >= hos::Version_23_0_1);
+
 namespace impl {
 #define AMS_DEFINE_SYSTEM_THREAD(__AMS_THREAD_PRIORITY__, __AMS_MODULE__,      \
                                  __AMS_THREAD_NAME__)                          \
@@ -62,6 +67,7 @@ void FinalizeFsHeap() { lmem::DestroyExpHeap(g_fs_heap_handle); }
 namespace {
 static fs::FileHandle g_logger_file;
 static s64 g_logger_file_ofs;
+static bool g_logger_ready = false;
 constinit os::SdkMutex g_logger_file_mutex;
 
 void LogFileLogObserver(const diag::LogMetaData &meta,
@@ -70,9 +76,9 @@ void LogFileLogObserver(const diag::LogMetaData &meta,
 
     std::scoped_lock lk(g_logger_file_mutex);
 
-    R_ABORT_UNLESS(fs::WriteFile(g_logger_file, g_logger_file_ofs, body.message,
-                                 body.message_size, fs::WriteOption::Flush));
-    g_logger_file_ofs += body.message_size;
+    if (R_SUCCEEDED(fs::WriteFile(g_logger_file, g_logger_file_ofs, body.message,
+                                  body.message_size, fs::WriteOption::Flush)))
+        g_logger_file_ofs += body.message_size;
 }
 
 void InitializeFileLogger() {
@@ -83,13 +89,13 @@ void InitializeFileLogger() {
 
     auto result = fs::HasDirectory(&dir_exists, path);
     if (R_FAILED(result)) {
-        AMS_ABORT("Cannot access the sdcard!");
+        return;
     }
 
     if (!dir_exists) {
         result = fs::CreateDirectory(path);
         if (R_FAILED(result)) {
-            AMS_ABORT("Cannot create logs directory on the scard!");
+            return;
         }
     }
 
@@ -99,11 +105,17 @@ void InitializeFileLogger() {
 
     result = fs::CreateFile(path, 0);
     if (R_FAILED(result) && !fs::ResultPathAlreadyExists::Includes(result)) {
-        AMS_ABORT("Cannot create log file!");
+        return;
     }
 
-    R_ABORT_UNLESS(
-        fs::OpenFile(std::addressof(g_logger_file), path, fs::OpenMode_All));
+    if (R_FAILED(fs::OpenFile(&g_logger_file, path, fs::OpenMode_All))) return;
+    // This log describes only the current boot. Overwriting from offset zero
+    // without truncation leaves v1's unrelated clients in the old file tail.
+    if (R_FAILED(fs::SetFileSize(g_logger_file, 0))) {
+        fs::CloseFile(g_logger_file);
+        return;
+    }
+    g_logger_ready = true;
 
     g_logger_file_ofs = 0;
 
@@ -113,7 +125,7 @@ void InitializeFileLogger() {
 void FinalizeFileLogger() {
     diag::impl::ResetDefaultLogObserver();
 
-    fs::CloseFile(g_logger_file);
+    if (g_logger_ready) fs::CloseFile(g_logger_file);
 }
 } // namespace
 
@@ -149,13 +161,11 @@ void InitializeSystemModule() {
     /* Initialize settings */
     R_ABORT_UNLESS((Result)::setsysInitialize());
 
-    /* Initialize time for file dating :3 */
-    R_ABORT_UNLESS((Result)::timeInitialize());
+    // Metadata uses the monotonic system tick; PCAP wall-clock dating is off.
+    // Do not open unused time-service sessions during system startup.
 }
 
 void FinalizeSystemModule() {
-    timeExit();
-
     setsysExit();
 
     FinalizeFileLogger();
@@ -190,14 +200,8 @@ bool ShouldSslMitm() {
 }
 
 bool ShouldDumpSslTraffic() {
-    u8 en = 0;
-    if (settings::fwdbg::GetSettingsItemValue(
-            std::addressof(en), sizeof(en), "network_mitm",
-            "should_dump_ssl_traffic") == sizeof(en)) {
-        return (en != 0);
-    }
-
-    return true;
+    // This diagnostic fork never writes decrypted traffic or credentials.
+    return false;
 }
 
 bool ShouldMitmAll() {
@@ -234,32 +238,33 @@ bool g_should_disable_ssl_verification;
 PcapLinkType g_link_type;
 
 enum PortIndex {
-    PortIndex_SslMitm,
     PortIndex_SslSystemMitm,
     PortIndex_Count,
 };
 
-constexpr sm::ServiceName MitmSslServiceName = sm::ServiceName::Encode("ssl");
 constexpr sm::ServiceName MitmSslSystemServiceName =
     sm::ServiceName::Encode("ssl:s");
 
 struct ServerOptions {
-    // FIXME: Use real values from SSL after reverse
+    // Preserve the upstream per-session ABI capacity. Only the number of
+    // concurrently stored sessions/objects is bounded for this NIM experiment.
     static constexpr size_t PointerBufferSize = 0x10000;
-    static constexpr size_t MaxDomains = 0x40;
-    static constexpr size_t MaxDomainObjects = 0x4000;
+    static constexpr size_t MaxDomains = 16;
+    static constexpr size_t MaxDomainObjects = 256;
     static constexpr bool CanDeferInvokeRequest = false;
     static constexpr bool CanManageMitmServers = true;
 };
 
+constexpr size_t MaxSessions = 16;
+
 class ServerManager final
-    : public ams::sf::hipc::ServerManager<PortIndex_Count, ServerOptions> {
+    : public ams::sf::hipc::ServerManager<PortIndex_Count, ServerOptions, MaxSessions> {
   private:
     virtual Result OnNeedsToAccept(int port_index, Server *server) override;
 };
 
-ServerManager g_server_manager_for_user;
-ServerManager g_server_manager_for_system;
+static_assert(sizeof(ServerManager) < 1152_KB, "NIM server static budget exceeded");
+ServerManager g_server_manager;
 
 Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
     AMS_LOG("OnNeedsToAccept\n");
@@ -270,17 +275,10 @@ Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
     server->AcknowledgeMitmSession(std::addressof(forward_service),
                                    std::addressof(client_info));
 
+    AMS_LOG("forward_pointer_buffer_size=%u\n", static_cast<unsigned>(forward_service->pointer_buffer_size));
+    TraceResourceSnapshot("accept");
+
     switch (port_index) {
-    case PortIndex_SslMitm:
-        AMS_LOG("AcceptMitmImpl SSL titleid: %lx\n",
-                (u64)client_info.program_id);
-        R_RETURN(this->AcceptMitmImpl(
-            server,
-            ams::sf::CreateSharedObjectEmplaced<ISslService, SslServiceImpl>(
-                decltype(forward_service)(forward_service), client_info,
-                g_should_dump_ssl_traffic, g_link_type,
-                g_ca_certificate_public_key_der),
-            forward_service));
     case PortIndex_SslSystemMitm:
         AMS_LOG("AcceptMitmImpl SSL SYSTEM titleid: %lx\n",
                 (u64)client_info.program_id);
@@ -290,13 +288,14 @@ Result ServerManager::OnNeedsToAccept(int port_index, Server *server) {
                                                 SslServiceForSystemImpl>(
                 decltype(forward_service)(forward_service), client_info,
                 g_should_dump_ssl_traffic, g_link_type,
-                g_ca_certificate_public_key_der),
+                g_ca_certificate_public_key_der,
+                GetClientPkiOptions(client_info.program_id)),
             forward_service));
         AMS_UNREACHABLE_DEFAULT_CASE();
     }
 }
 
-constexpr size_t TotalThreads = 5;
+constexpr size_t TotalThreads = 2;
 static_assert(TotalThreads >= 1, "TotalThreads");
 constexpr size_t NumExtraThreads = TotalThreads - 1;
 constexpr size_t ThreadStackSize = 0x8000;
@@ -305,57 +304,27 @@ alignas(os::MemoryPageSize) u8
 
 os::ThreadType g_extra_threads[NumExtraThreads];
 
-void LoopServerThreadForUser(void *) {
-    /* Loop forever, servicing our user service. */
-    g_server_manager_for_user.LoopProcess();
-}
-
-void LoopServerThreadForSystem(void *) {
-    /* Loop forever, servicing our system service. */
-    g_server_manager_for_system.LoopProcess();
+void LoopServerThread(void *) {
+    g_server_manager.LoopProcess();
 }
 
 void ProcessForServerOnAllThreads() {
-    bool has_system_manager = hos::GetVersion() >= hos::Version_15_0_0;
-
-    /* Initialize threads. */
-    if constexpr (NumExtraThreads > 0) {
-        const s32 priority =
-            os::GetThreadCurrentPriority(os::GetCurrentThread());
-        for (size_t i = 0; i < NumExtraThreads; i++) {
-            if (has_system_manager) {
-                R_ABORT_UNLESS(os::CreateThread(
-                    g_extra_threads + i,
-                    i % 2 ? LoopServerThreadForUser : LoopServerThreadForSystem,
-                    nullptr, g_extra_thread_stacks[i], ThreadStackSize,
-                    priority));
-            } else {
-                R_ABORT_UNLESS(os::CreateThread(
-                    g_extra_threads + i, LoopServerThreadForUser, nullptr,
-                    g_extra_thread_stacks[i], ThreadStackSize, priority));
-            }
-        }
+    // A second worker permits independent sessions to progress while an SSL
+    // operation blocks. If the shared thread quota is exhausted, the main
+    // thread can still serve requests; worker creation must not fatal.
+    bool worker_started = false;
+    const auto priority = os::GetThreadCurrentPriority(os::GetCurrentThread());
+    const Result rc = os::CreateThread(g_extra_threads, LoopServerThread, nullptr,
+                                      g_extra_thread_stacks[0], ThreadStackSize, priority);
+    if (R_SUCCEEDED(rc)) {
+        os::StartThread(g_extra_threads);
+        worker_started = true;
+    } else {
+        AMS_LOG("extra_worker_disabled result=0x%08X\n", rc.GetValue());
     }
-
-    /* Start extra threads. */
-    if constexpr (NumExtraThreads > 0) {
-        for (size_t i = 0; i < NumExtraThreads; i++) {
-            os::StartThread(g_extra_threads + i);
-        }
-    }
-
-    /* Loop this thread. */
-    if (has_system_manager)
-        LoopServerThreadForSystem(nullptr);
-    else
-        LoopServerThreadForUser(nullptr);
-
-    /* Wait for extra threads to finish. */
-    if constexpr (NumExtraThreads > 0) {
-        for (size_t i = 0; i < NumExtraThreads; i++) {
-            os::WaitThread(g_extra_threads + i);
-        }
-    }
+    TraceResourceSnapshot("serving");
+    LoopServerThread(nullptr);
+    if (worker_started) os::WaitThread(g_extra_threads);
 }
 
 Result ReadFileToBuffer(const char *path, void *buffer, size_t buffer_size,
@@ -383,70 +352,15 @@ Result ReadFileToBuffer(const char *path, void *buffer, size_t buffer_size,
 
 void Initialize(bool should_dump_ssl_traffic, bool should_mitm_all,
                 bool should_disable_ssl_verification) {
-    g_ca_certificate_public_key_pem = MakeSpan(
-        g_ca_public_key_storage_pem, sizeof(g_ca_public_key_storage_pem));
-    g_should_dump_ssl_traffic = should_dump_ssl_traffic;
+    AMS_UNUSED(should_dump_ssl_traffic, should_disable_ssl_verification);
+    InitializeDevicePkiPolicy();
+    g_should_dump_ssl_traffic = false;
+    g_should_disable_ssl_verification = false;
     g_should_mitm_all = should_mitm_all;
-    g_should_disable_ssl_verification = should_disable_ssl_verification;
     g_link_type = PcapLinkType::User;
-
-    char pcap_link_type[16];
-    auto read_size = settings::fwdbg::GetSettingsItemValue(
-        pcap_link_type, sizeof(pcap_link_type), "network_mitm",
-        "pcap_link_type");
-
-    if (read_size != 0) {
-        if (!strcmp(pcap_link_type, "user")) {
-            g_link_type = PcapLinkType::User;
-        } else if (!strcmp(pcap_link_type, "ip")) {
-            g_link_type = PcapLinkType::Ip;
-        } else if (!strcmp(pcap_link_type, "ethernet")) {
-            g_link_type = PcapLinkType::Ethernet;
-        }
-    }
-
-    char setting_path[ams::fs::EntryNameLengthMax + 1];
-    char custom_cert_path[ams::fs::EntryNameLengthMax + 1];
-    read_size = settings::fwdbg::GetSettingsItemValue(
-        setting_path, sizeof(setting_path), "network_mitm",
-        "custom_ca_public_cert");
-    if (read_size != 0) {
-        util::SNPrintf(custom_cert_path, sizeof(custom_cert_path), "%s:/%s",
-                       ams::fs::impl::SdCardFileSystemMountName, setting_path);
-        AMS_LOG("Attempting to load custom CA public cert at %s\n",
-                custom_cert_path);
-
-        size_t out_size;
-
-        if (R_SUCCEEDED(ReadFileToBuffer(
-                custom_cert_path, g_ca_certificate_public_key_pem.data(),
-                g_ca_certificate_public_key_pem.size_bytes(), out_size))) {
-            g_ca_certificate_public_key_pem =
-                MakeSpan(g_ca_public_key_storage_pem, out_size);
-
-            size_t der_cert_size;
-            Span<uint8_t> temp_der =
-                MakeSpan(g_ca_public_key_storage_der,
-                         sizeof(g_ca_public_key_storage_der));
-            if (!ConvertPemToDer(g_ca_certificate_public_key_pem, temp_der,
-                                 der_cert_size)) {
-                AMS_LOG("Cannot convert CA to DER!\n");
-            } else {
-                g_ca_certificate_public_key_der =
-                    MakeSpan(g_ca_public_key_storage_der, der_cert_size);
-                AMS_LOG("Custom CA public cert at %s was loaded\n",
-                        custom_cert_path);
-            }
-        } else {
-            AMS_LOG("Failed to load custom CA public cert at %s\n",
-                    custom_cert_path);
-        }
-    } else {
-        AMS_LOG("No custom CA provided.\n");
-        AMS_LOG("To provide the public cert, set \"custom_ca_public_cert = "
-                "str!my_ca.pem\" in system_settings.ini\n");
-    }
+    // Deliberately never load custom_ca_public_cert in this build.
 }
+
 } // namespace ssl::sf::impl
 
 void Main() {
@@ -473,11 +387,13 @@ void Main() {
     Initialize(should_dump_ssl_traffic, should_mitm_all,
                should_disable_ssl_verification);
 
-    if (should_mitm_all) {
-        AMS_LOG("MITM enabled on all users\n");
+    if (g_targeted_device_pki_mode) {
+        AMS_LOG("Targeted mode: NIM ssl:s allowlist; should_mitm_all ignored\n");
+    } else {
+        AMS_LOG("Targeted mode disabled: no clients accepted\n");
     }
 
-    if (should_disable_ssl_verification) {
+    if (g_should_disable_ssl_verification) {
         AMS_LOG("SSL verification will be forcefully disabled\n");
     }
 
@@ -485,16 +401,15 @@ void Main() {
         AMS_LOG("SSL service traffic dumping disabled\n");
     }
 
-    /* Create mitm servers. */
-    R_ABORT_UNLESS(
-        (g_server_manager_for_user.RegisterMitmServer<SslServiceImpl>(
-            PortIndex_SslMitm, MitmSslServiceName)));
-
-    if (hos::GetVersion() >= hos::Version_15_0_0) {
-        R_ABORT_UNLESS(
-            (g_server_manager_for_system.RegisterMitmServer<SslServiceImpl>(
-                PortIndex_SslSystemMitm, MitmSslSystemServiceName)));
-    }
+    AMS_LOG("account-link-fallback-v2 ports=ssl:s sessions=%llu domains=%llu objects=%llu workers=%llu manager_bytes=%llu\n",
+        static_cast<unsigned long long>(MaxSessions),
+        static_cast<unsigned long long>(ServerOptions::MaxDomains),
+        static_cast<unsigned long long>(ServerOptions::MaxDomainObjects),
+        static_cast<unsigned long long>(TotalThreads),
+        static_cast<unsigned long long>(sizeof(ServerManager)));
+    TraceResourceSnapshot("before_register");
+    R_ABORT_UNLESS((g_server_manager.RegisterMitmServer<SslServiceForSystemImpl>(
+        PortIndex_SslSystemMitm, MitmSslSystemServiceName)));
 
     /* Loop forever, servicing our services. */
     AMS_LOG("Accepting requests.\n");

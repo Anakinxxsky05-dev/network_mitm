@@ -16,6 +16,7 @@
 #include "networkmitm_ssl_service_impl.hpp"
 #include "networkmitm_utils.hpp"
 #include "shim/ssl_shim.h"
+#include "networkmitm_pki_trace.hpp"
 #include <stratosphere.hpp>
 
 namespace ams::ssl::sf::impl {
@@ -23,26 +24,27 @@ Result SslServiceImpl::CreateContext(
     const ams::ssl::sf::SslVersion &version,
     const ams::sf::ClientProcessId &client_pid,
     ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContext>> out) {
-    // If we aren't mitm the traffic or disabling verifications, we don't want
-    // to control the sub objects to reduce overhead.
-    if (!m_should_dump_traffic && !g_should_disable_ssl_verification) {
-        return sm::mitm::ResultShouldForwardToSession();
-    }
-
+    // This service is accepted only for the fixed account-link diagnostic
+    // candidates. The wrapper remains transparent after recording command 0.
+    if (!m_diagnostic_trace) return sm::mitm::ResultShouldForwardToSession();
+    const u64 context_id = AllocateTraceContextId();
+    TracePki(true, m_client_info, context_id, "CreateContext",
+             "service=ssl command=0 phase=begin");
     Service out_tmp;
-    R_TRY(sslCreateContext_sfMitm(
+    const Result rc = sslCreateContext_sfMitm(
         m_forward_service.get(), static_cast<u32>(version),
         static_cast<u64>(client_pid.GetValue()),
-        static_cast<u64>(client_pid.GetValue()), std::addressof(out_tmp)));
+        static_cast<u64>(client_pid.GetValue()), std::addressof(out_tmp));
+    TracePki(true, m_client_info, context_id, "CreateContext",
+             "service=ssl command=0 forward_result=0x%08X", rc.GetValue());
+    R_TRY(rc);
 
     const ams::sf::cmif::DomainObjectId target_object_id{
         serviceGetObjectId(std::addressof(out_tmp))};
-    out.SetValue(
-        ams::sf::CreateSharedObjectEmplaced<ISslContext, SslContextImpl>(
-            std::make_unique<::Service>(out_tmp), m_client_info,
-            m_should_dump_traffic, m_link_type),
-        target_object_id);
-
+    out.SetValue(ams::sf::CreateSharedObjectEmplaced<ISslContext, SslContextImpl>(
+                     std::make_unique<::Service>(out_tmp), m_client_info,
+                     m_should_dump_traffic, m_link_type, context_id, true),
+                 target_object_id);
     R_SUCCEED();
 }
 
@@ -50,28 +52,17 @@ Result SslServiceImpl::GetCertificates(
     const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids,
     ams::sf::Out<u32> certificates_count,
     const ams::sf::OutBuffer &certificates) {
-    R_TRY(sslGetCertificates_sfMitm(
-        m_forward_service.get(),
-        reinterpret_cast<const u32 *>(ids.GetPointer()), ids.GetSize(),
-        certificates_count.GetPointer(), certificates.GetPointer(),
-        certificates.GetSize()));
-
-    R_TRY(PatchCertificates(ids, certificates_count, certificates));
-
-    R_SUCCEED();
+    AMS_UNUSED(ids, certificates_count, certificates);
+    // The experiment does not own ordinary contexts or server trust.
+    return sm::mitm::ResultShouldForwardToSession();
 }
 
 Result SslServiceImpl::GetCertificateBufSize(
     const ams::sf::InArray<ams::ssl::sf::CaCertificateId> &ids,
     ams::sf::Out<u32> buffer_size) {
-    R_TRY(sslGetCertificateBufSize_sfMitm(
-        m_forward_service.get(),
-        reinterpret_cast<const u32 *>(ids.GetPointer()), ids.GetSize(),
-        buffer_size.GetPointer()));
-
-    R_TRY(PatchCertificateBufSize(ids, buffer_size));
-
-    R_SUCCEED();
+    AMS_UNUSED(ids, buffer_size);
+    // The experiment does not own ordinary contexts or server trust.
+    return sm::mitm::ResultShouldForwardToSession();
 }
 
 } // namespace ams::ssl::sf::impl

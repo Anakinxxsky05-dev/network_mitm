@@ -16,6 +16,7 @@
 #pragma once
 #include <stratosphere.hpp>
 #include "networkmitm_utils.hpp"
+#include "networkmitm_device_pki.hpp"
 #include "networkmitm_ssl_types.hpp"
 #include "networkmitm_ssl_context_impl.hpp"
 
@@ -30,19 +31,15 @@ AMS_SF_DEFINE_MITM_INTERFACE(ams::ssl::sf, ISslService, AMS_INTERFACE_ISSLSERVIC
 namespace ams::ssl::sf::impl {
     class SslServiceImpl : ams::sf::MitmServiceImplBase {
         private:
+            const bool m_diagnostic_trace;
             bool m_should_dump_traffic;
             PcapLinkType m_link_type;
             Span<uint8_t> m_ca_certificate_public_key_der;
         public:
-            SslServiceImpl(std::shared_ptr<::Service> &&s, const sm::MitmProcessInfo &c, bool should_dump_traffic, PcapLinkType link_type, Span<uint8_t> ca_certificate_public_key_der) : MitmServiceImplBase(std::move(s), c), m_should_dump_traffic(should_dump_traffic), m_link_type(link_type), m_ca_certificate_public_key_der(ca_certificate_public_key_der) { /* ... */ }
+            SslServiceImpl(std::shared_ptr<::Service> &&s, const sm::MitmProcessInfo &c, bool should_dump_traffic, PcapLinkType link_type, Span<uint8_t> ca_certificate_public_key_der, bool diagnostic_trace) : MitmServiceImplBase(std::move(s), c), m_diagnostic_trace(diagnostic_trace), m_should_dump_traffic(should_dump_traffic), m_link_type(link_type), m_ca_certificate_public_key_der(ca_certificate_public_key_der) { /* ... */ }
 
             static bool ShouldMitm(const ams::sm::MitmProcessInfo &client_info) {
-                // AMS_LOG("ShouldMitm pid: %lx tid: %lx\n", (u64)client_info.process_id, (u64)client_info.program_id);
-
-                if (g_should_mitm_all)
-                    return true;
-
-                return ncm::IsApplicationId(client_info.program_id);
+                return ShouldMitmProgram(client_info.program_id, false);
             }
 
             Result CreateContext(const ams::ssl::sf::SslVersion &version, const ams::sf::ClientProcessId &client_pid, ams::sf::Out<ams::sf::SharedPointer<ams::ssl::sf::ISslContext>> out);

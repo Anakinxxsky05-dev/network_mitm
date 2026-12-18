@@ -14,10 +14,32 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include "networkmitm_ssl_context_impl.hpp"
+#include "networkmitm_account_link_diagnostic.hpp"
+#include "networkmitm_pki_trace.hpp"
 #include "shim/ssl_shim.h"
 #include <stratosphere.hpp>
 
 namespace ams::ssl::sf::impl {
+namespace {
+struct OrdinaryRegisterBackend {
+    Service *context;
+    const sm::MitmProcessInfo &client;
+    u64 context_id;
+    std::uint32_t ForwardOriginal(std::uint32_t type, std::uint64_t *id) {
+        return sslContextRegisterInternalPki_sfMitm(context, type, id);
+    }
+    void LogOriginal(std::uint32_t type, std::uint32_t result) {
+        if (result == 0) {
+            TracePki(true, client, context_id, "RegisterInternalPki",
+                     "service=ssl command=8 type=%u forward_result=0x%08X",
+                     type, result);
+        } else {
+            TracePki(true, client, context_id, "RegisterInternalPki",
+                     "service=ssl command=8 type=%u forward_result=0x%08X", type, result);
+        }
+    }
+};
+} // namespace
 Result SslContextImpl::SetOption(const ams::ssl::sf::OptionType &option,
                                  u32 value) {
     R_TRY(sslContextSetOption_sfMitm(m_forward_service.get(),
@@ -40,61 +62,12 @@ Result SslContextImpl::CreateConnection(
     R_TRY(sslContextCreateConnection_sfMitm(m_forward_service.get(),
                                             std::addressof(out_tmp)));
 
-    PcapFileWriter *writter = nullptr;
-
-    if (m_should_dump_traffic) {
-        Result pcap_setup = EnsureDirectory(m_client_info.program_id);
-
-        if (R_SUCCEEDED(pcap_setup)) {
-            char pcap_path[ams::fs::EntryNameLengthMax + 1];
-
-            int retry_count = 0;
-            const int max_retry_count = 5;
-
-            while ((R_FAILED(pcap_setup) || retry_count == 0) &&
-                   retry_count < max_retry_count) {
-
-                GetNewFilePathForPcap(pcap_path, sizeof(pcap_path),
-                                      m_client_info.program_id);
-
-                pcap_setup = fs::CreateFile(pcap_path, 0);
-
-                retry_count++;
-            }
-
-            fs::FileHandle file_handle;
-            pcap_setup = fs::OpenFile(std::addressof(file_handle), pcap_path,
-                                      fs::OpenMode_All);
-
-            if (R_SUCCEEDED(pcap_setup)) {
-                u8 mac_dst[6] = {0xfe, 0xff, 0x20, 0x00, 0x01, 0x00};
-                u8 ip_dst[4] = {0x05, 0x05, 0x05, 0x05};
-                uint16_t port_dst = 80;
-
-                u8 mac_src[6] = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00};
-                u8 ip_src[4] = {0x03, 0x03, 0x03, 0x03};
-                uint16_t port_src = 6969;
-
-                EthernetPeerInfo dst(mac_dst, Ip4Adderss(ip_dst), port_dst);
-                EthernetPeerInfo src(mac_src, Ip4Adderss(ip_src), port_src);
-
-                writter =
-                    new PcapFileWriter(file_handle, m_link_type, dst, src);
-            }
-        }
-
-        if (R_FAILED(pcap_setup)) {
-            AMS_LOG("PCAP file creation failed, capture will be disabled for "
-                    "this session! (tid: %lx)\n", static_cast<u64>(m_client_info.program_id));
-        }
-    }
-
     const ams::sf::cmif::DomainObjectId target_object_id{
         serviceGetObjectId(std::addressof(out_tmp))};
 
     out.SetValue(
         ams::sf::CreateSharedObjectEmplaced<ISslConnection, SslConnectionImpl>(
-            std::make_unique<::Service>(out_tmp), m_client_info, writter),
+            std::make_unique<::Service>(out_tmp), m_client_info),
         target_object_id);
 
     R_SUCCEED();
@@ -145,11 +118,13 @@ Result SslContextImpl::RemoveClientPki(u64 certificate_id) {
 
 Result SslContextImpl::RegisterInternalPki(const ams::ssl::sf::InternalPki &pki,
                                            ams::sf::Out<u64> certificate_id) {
-    R_TRY(sslContextRegisterInternalPki_sfMitm(m_forward_service.get(),
-                                               static_cast<u32>(pki),
-                                               certificate_id.GetPointer()));
-
-    R_SUCCEED();
+    // Account-link diagnostics only observe command 8. No fallback, key
+    // generation/import, or result transformation is reachable from here.
+    OrdinaryRegisterBackend backend{m_forward_service.get(), m_client_info,
+                                    m_context_id};
+    const u32 result = nextendo::diagnostic::ForwardOrdinaryRegisterInternalPki(
+        backend, static_cast<u32>(pki), certificate_id.GetPointer());
+    return Result(result);
 }
 
 Result
