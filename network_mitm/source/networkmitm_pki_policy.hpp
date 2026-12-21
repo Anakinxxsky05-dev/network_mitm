@@ -11,6 +11,14 @@ namespace nextendo::pki {
 constexpr std::uint64_t NimProgramId = 0x0100000000000025ULL;
 constexpr std::uint64_t AccountProgramId = 0x010000000000001EULL;
 constexpr std::uint64_t NpnsProgramId = 0x010000000000002FULL;
+constexpr std::uint64_t EupldProgramId = 0x0100000000000030ULL;
+
+constexpr bool IsAllowedTargetProgram(std::uint64_t program) {
+    return program == NimProgramId ||
+           program == AccountProgramId ||
+           program == NpnsProgramId ||
+           program == EupldProgramId;
+}
 
 // Account-link diagnostics are deliberately a fixed, reviewed set. These IDs
 // are not parsed from configuration: a setting must never turn ordinary ssl
@@ -41,7 +49,7 @@ constexpr bool AccountLinkDiagnosticCandidatesAreUnique() {
 }
 static_assert(AccountLinkDiagnosticCandidatesAreUnique());
 
-constexpr std::size_t MaxPrograms = 3;
+constexpr std::size_t MaxPrograms = 4;
 
 struct Policy {
     bool enabled = false;
@@ -49,8 +57,8 @@ struct Policy {
     std::size_t count = 0;
 
     bool Contains(std::uint64_t program) const {
-        // Defense in depth: only NIM, Account, and NPNS are allowed targets.
-        if (program != NimProgramId && program != AccountProgramId && program != NpnsProgramId) return false;
+        // Defense in depth: only NIM, Account, NPNS, and EUPLD are allowed targets.
+        if (!IsAllowedTargetProgram(program)) return false;
         for (std::size_t i = 0; i < count; ++i)
             if (programs[i] == program) return true;
         return false;
@@ -139,8 +147,8 @@ inline bool ParsePrograms(Policy &policy, const char *data, std::size_t size) {
             value = (value << 4) | digit;
         }
 
-        // Only NIM, Account, and NPNS are allowed
-        if (value != NimProgramId && value != AccountProgramId && value != NpnsProgramId) {
+        // Only NIM, Account, NPNS, and EUPLD are allowed
+        if (!IsAllowedTargetProgram(value)) {
             policy.count = 0;
             return false;
         }
